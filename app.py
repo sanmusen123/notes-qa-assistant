@@ -31,34 +31,80 @@ def offline_summary(text):
     return "【离线演示摘要】\n" + "\n".join("- " + x for x in s[:3])
 
 
-def offline_quiz(text):
-    """无 Key 时的填空式小测验：按双字词频从笔记里挖空出题。"""
+def offline_quiz(text, n=5):
+    """无 Key 时的填空式小测验：按双字词频从笔记里挖空出题。
+
+    修复 2026-12-05：旧版要求候选词在全文出现 >=3 次且至少 4 个候选词
+    才能凑出 4 个选项，秦朝统一那份示例笔记只有 3 个候选词
+    （秦朝/统一/中央），结果返回 0 道题，页面上什么都不显示；
+    而且正确答案永远排在第 1 个选项。新版把出题词门槛降到 >=2 次，
+    干扰项可用出现 1 次的词，上限提到 5 道，并打乱选项顺序。
+    """
+    import random
+
     from collections import Counter as _C
     chars = re.findall(r"[\u4e00-\u9fa5]", text)
     pairs = ["".join(chars[i:i + 2]) for i in range(len(chars) - 1)]
     stop = set("的是在和把与为由对将要会可也都就")
-    freq = _C(x for x in pairs if text.count(x) >= 3 and not (set(x) & stop))
+    pair_counts = _C(pairs)
+    first_seen = {}
+    for i, p in enumerate(pairs):
+        first_seen.setdefault(p, i)
+    # 上下文多样性：真词前后搭配多变；“央集”（只出现在“中央集权”里）
+    # 这类跨词边界的双字串前后搭配几乎固定，用来排除它们当答案词。
+    left_ctx, right_ctx = {}, {}
+    for i, p in enumerate(pairs):
+        left_ctx.setdefault(p, set()).add(chars[i - 1] if i > 0 else "")
+        right_ctx.setdefault(p, set()).add(chars[i + 2] if i + 2 < len(chars) else "")
+    # 候选词按词频降序、首次出现顺序排列；干扰项可用低频词
+    ranked = sorted(
+        (p for p in pair_counts if not (set(p) & stop)),
+        key=lambda p: (-pair_counts[p], first_seen[p]),
+    )
     eng = re.findall(r"[A-Za-z]{3,}", text)
     for w, c in _C(eng).items():
-        if c >= 2:
-            freq[w] = c
-    cands = [w for w, _ in freq.most_common(12)]
+        if c >= 2 and w not in ranked:
+            ranked.append(w)
+    # 出题词：出现 >=2 次、上下文多样（前后搭配总数 >=3）、
+    # 且不以“了/着/过”等虚词结尾——“一了”这种挖空毫无意义。
+    # 实在没有才退到只出现 1 次的词。
+    particles = set("了着过地得吗呢吧啊")
+    answers = [
+        w for w in ranked
+        if pair_counts.get(w, _C(eng).get(w, 0)) >= 2
+        and w[-1] not in particles
+        and len(left_ctx.get(w, set())) + len(right_ctx.get(w, set())) >= 3
+    ]
+    if not answers:
+        answers = [w for w in ranked if pair_counts.get(w, _C(eng).get(w, 0)) >= 2]
+    if not answers:
+        answers = ranked
+    # 干扰项也优先用上下文多样的词（去掉“合作/央集”这类跨词假词）；
+    # 池子不够 4 个时才退回不过滤的候选词，保证短笔记也能出题。
+    diverse = [
+        w for w in ranked
+        if len(left_ctx.get(w, set())) + len(right_ctx.get(w, set())) >= 3
+    ]
+    pool = diverse if len(diverse) >= 4 else ranked
+    rng = random.Random(text)  # 同一份笔记每次出题顺序固定，方便复现
     quiz, used = [], set()
     for sent in sentences(text):
-        for w in cands:
+        for w in answers:
             if w in sent and w not in used and len(sent) > len(w) + 6:
-                others = [x for x in cands if x != w][:3]
+                others = [x for x in pool if x != w][:3]
                 if len(others) < 3:
                     continue
+                options = [w] + others
+                rng.shuffle(options)
                 quiz.append({
                     "question": sent.replace(w, "____", 1),
-                    "options": [w] + others,
-                    "answer": 0,
+                    "options": options,
+                    "answer": options.index(w),
                     "explain": "原文提到：" + sent,
                 })
                 used.add(w)
                 break
-        if len(quiz) >= 3:
+        if len(quiz) >= n:
             break
     return quiz
 
@@ -136,6 +182,8 @@ if st.session_state.get("quiz"):
             ok = q["options"].index(choice) == q["answer"]
             st.write("✅ 答对了！" if ok else "❌ 正确答案是：" + q["options"][q["answer"]])
             st.write(q.get("explain", ""))
+elif "quiz" in st.session_state:
+    st.info("离线演示没能从这份笔记里出题：笔记太短或重复词太少。换一份长一点的笔记，或填 API Key 用 AI 出题。")
 
 st.divider()
 st.subheader("💬 针对笔记提问")
